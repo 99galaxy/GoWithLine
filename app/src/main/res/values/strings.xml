@@ -58,6 +58,8 @@
     <string name="mock_status_no_location">系统定位未开启（点击设置）</string>
     <string name="mock_status_not_selected">未选中“GoWithLine”为模拟位置应用（点击设置）</string>
     <string name="mock_status_running">%1$s · 注入 %2$d · 回读 %3$d（点击自检）</string>
+    <string name="mock_status_echo_stale">%1$s · 注入 %2$d · 回读中断（累计 %3$d）</string>
+    <string name="diagnostics_include_coordinates">复制时包含回读坐标</string>
     <string name="mock_status_providers">GPS%1$s NETWORK%2$s FUSED%3$s</string>
 
     <string name="dialog_mock_title">需要模拟位置权限</string>

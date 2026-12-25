@@ -27,9 +27,11 @@ public final class RouteSimplifier {
         double mPerLat = GeoMath.metersPerDegreeLat();
         double[] xs = new double[n];
         double[] ys = new double[n];
-        for (int i = 0; i < n; i++) {
-            xs[i] = points.get(i).lng * mPerLng;
-            ys[i] = points.get(i).lat * mPerLat;
+        // Unwrap adjacent longitudes so a date-line crossing stays local.
+        for (int i = 1; i < n; i++) {
+            double delta = GeoMath.longitudeDelta(points.get(i - 1).lng, points.get(i).lng);
+            xs[i] = xs[i - 1] + delta * mPerLng;
+            ys[i] = (points.get(i).lat - lat0) * mPerLat;
         }
 
         ArrayList<int[]> stack = new ArrayList<>();

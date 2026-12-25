@@ -897,10 +897,13 @@ public class MainActivity extends AppCompatActivity {
                         diagnostics.gpsReady ? "✓" : "✗",
                         diagnostics.networkReady ? "✓" : "✗",
                         diagnostics.fusedReady ? "✓" : "✗");
-                textMockStatus.setText(getString(R.string.mock_status_running,
+                boolean recent = diagnostics.hasRecentEcho(SystemClock.elapsedRealtime());
+                boolean stale = diagnostics.echoCount > 0 && !recent;
+                textMockStatus.setText(getString(stale
+                                ? R.string.mock_status_echo_stale : R.string.mock_status_running,
                         providers, diagnostics.injectedCount, diagnostics.echoCount));
                 textMockStatus.setTextColor(ContextCompat.getColor(this,
-                        diagnostics.echoCount > 0 ? R.color.status_ok : R.color.status_error));
+                        recent ? R.color.status_ok : R.color.status_error));
                 return;
             }
         }

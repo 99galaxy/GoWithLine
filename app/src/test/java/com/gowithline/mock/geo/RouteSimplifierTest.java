@@ -42,6 +42,26 @@ public class RouteSimplifierTest {
     }
 
     @Test
+    public void preservesTurnBeforeCrossingDateLineInEitherDirection() {
+        for (int sign : new int[]{1, -1}) {
+            List<PointD> points = Arrays.asList(
+                    new PointD(0, sign * 179.999),
+                    new PointD(0, sign * 179.997),
+                    new PointD(0, sign * -179.999));
+            assertEquals(points, RouteSimplifier.simplify(points, 3.0));
+        }
+    }
+
+    @Test
+    public void simplifiesStraightLineAcrossDateLine() {
+        List<PointD> points = Arrays.asList(
+                new PointD(0, 179.998), new PointD(0, 179.999),
+                new PointD(0, -179.999), new PointD(0, -179.998));
+        assertEquals(Arrays.asList(points.get(0), points.get(3)),
+                RouteSimplifier.simplify(points, 3.0));
+    }
+
+    @Test
     public void duplicatePointsAreRemoved() {
         List<PointD> input = Arrays.asList(
                 new PointD(30, 120),
