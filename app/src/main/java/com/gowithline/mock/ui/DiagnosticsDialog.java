@@ -5,6 +5,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.os.SystemClock;
+import android.view.View;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.google.android.material.checkbox.MaterialCheckBox;
@@ -27,20 +29,21 @@ public final class DiagnosticsDialog {
                             boolean simulationActive) {
         String deviceInfo = buildDeviceInfo(activity, simulationActive);
         long now = SystemClock.elapsedRealtime();
+        View content = activity.getLayoutInflater().inflate(R.layout.dialog_diagnostics, null);
+        TextView report = content.findViewById(R.id.diagnosticsReport);
         String message = deviceInfo + buildServiceText(diagnostics, now, true);
-        MaterialCheckBox includeCoordinates = new MaterialCheckBox(activity);
-        includeCoordinates.setText(R.string.diagnostics_include_coordinates);
-        includeCoordinates.setChecked(false);
-        MaterialAlertDialogBuilder dialog = new MaterialAlertDialogBuilder(activity)
+        report.setText(message);
+        MaterialCheckBox includeCoordinates = content.findViewById(R.id.includeCoordinates);
+        if (diagnostics == null || diagnostics.echoCount == 0) {
+            includeCoordinates.setVisibility(View.GONE);
+        }
+        new MaterialAlertDialogBuilder(activity)
                 .setTitle("自检")
-                .setMessage(message)
+                .setView(content)
                 .setPositiveButton(R.string.dialog_ok, null)
                 .setNeutralButton("复制", (d, which) -> copy(activity,
-                        deviceInfo + buildServiceText(diagnostics, now, includeCoordinates.isChecked())));
-        if (diagnostics != null && diagnostics.echoCount > 0) {
-            dialog.setView(includeCoordinates);
-        }
-        dialog.show();
+                        deviceInfo + buildServiceText(diagnostics, now, includeCoordinates.isChecked())))
+                .show();
     }
 
     private static String buildDeviceInfo(Activity activity, boolean simulationActive) {
