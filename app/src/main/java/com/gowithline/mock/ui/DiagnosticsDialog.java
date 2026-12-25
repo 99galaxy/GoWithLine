@@ -4,8 +4,10 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.os.SystemClock;
 import android.widget.Toast;
 
+import com.google.android.material.checkbox.MaterialCheckBox;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.gowithline.mock.R;
 import com.gowithline.mock.service.ServiceDiagnostics;
@@ -23,17 +25,25 @@ public final class DiagnosticsDialog {
 
     public static void show(Activity activity, ServiceDiagnostics diagnostics,
                             boolean simulationActive) {
-        String message = buildText(activity, diagnostics, simulationActive);
-        new MaterialAlertDialogBuilder(activity)
+        String deviceInfo = buildDeviceInfo(activity, simulationActive);
+        long now = SystemClock.elapsedRealtime();
+        String message = deviceInfo + buildServiceText(diagnostics, now, true);
+        MaterialCheckBox includeCoordinates = new MaterialCheckBox(activity);
+        includeCoordinates.setText(R.string.diagnostics_include_coordinates);
+        includeCoordinates.setChecked(false);
+        MaterialAlertDialogBuilder dialog = new MaterialAlertDialogBuilder(activity)
                 .setTitle("自检")
                 .setMessage(message)
                 .setPositiveButton(R.string.dialog_ok, null)
-                .setNeutralButton("复制", (dialog, which) -> copy(activity, message))
-                .show();
+                .setNeutralButton("复制", (d, which) -> copy(activity,
+                        deviceInfo + buildServiceText(diagnostics, now, includeCoordinates.isChecked())));
+        if (diagnostics != null && diagnostics.echoCount > 0) {
+            dialog.setView(includeCoordinates);
+        }
+        dialog.show();
     }
 
-    public static String buildText(Activity activity, ServiceDiagnostics diagnostics,
-                                   boolean simulationActive) {
+    private static String buildDeviceInfo(Activity activity, boolean simulationActive) {
         StringBuilder builder = new StringBuilder();
         builder.append("开发者选项：")
                 .append(MockLocationHelper.isDeveloperOptionsEnabled(activity)
@@ -61,14 +71,24 @@ public final class DiagnosticsDialog {
                         ? "已授予" : "未授予")
                 .append('\n');
 
+        return builder.toString();
+    }
+
+    static String buildServiceText(ServiceDiagnostics diagnostics, long now,
+                                   boolean includeCoordinates) {
+        StringBuilder builder = new StringBuilder();
         if (diagnostics == null) {
             builder.append("模拟服务：未绑定\n");
-        } else if (!diagnostics.running && diagnostics.injectedCount == 0) {
+        } else if (diagnostics.isIdle()) {
             builder.append("模拟服务：未启动模拟\n");
         } else {
-            builder.append("模拟服务：")
-                    .append(diagnostics.running ? "运行中" : "已停止")
-                    .append('\n');
+            if (diagnostics.startupError != null) {
+                builder.append("模拟服务：启动失败（").append(diagnostics.startupError).append("）\n");
+            } else {
+                builder.append("模拟服务：")
+                        .append(diagnostics.running ? "运行中" : "已停止")
+                        .append('\n');
+            }
             appendProvider(builder, "GPS",
                     diagnostics.gpsReady, diagnostics.gpsError);
             appendProvider(builder, "NETWORK",
@@ -79,13 +99,19 @@ public final class DiagnosticsDialog {
                     .append(diagnostics.injectedCount)
                     .append(" 次\n");
             if (diagnostics.echoCount > 0) {
-                builder.append("系统回读：")
-                        .append(String.format(Locale.US,
-                                "成功 %d 次（%.5f, %.5f）",
-                                diagnostics.echoCount,
-                                diagnostics.echoLat,
-                                diagnostics.echoLng))
-                        .append('\n');
+                builder.append("系统回读：");
+                if (diagnostics.running && !diagnostics.hasRecentEcho(now)) {
+                    builder.append("回读中断，");
+                }
+                long ageSeconds = Math.max(0L, now - diagnostics.echoElapsedMs) / 1000;
+                builder.append("成功 ").append(diagnostics.echoCount)
+                        .append(" 次，上次在 ").append(ageSeconds)
+                        .append(" 秒前");
+                if (includeCoordinates) {
+                    builder.append(String.format(Locale.US, "（%.5f, %.5f）",
+                            diagnostics.echoLat, diagnostics.echoLng));
+                }
+                builder.append('\n');
             } else {
                 builder.append("系统回读：未收到匹配位置\n");
             }

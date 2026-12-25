@@ -58,7 +58,7 @@ body:
     id: selfcheck
     attributes:
       label: 自检文本
-      description: 设置 → 自检 → 复制，粘贴到这里。这一项最关键。
+      description: 设置 → 自检 → 复制，粘贴到这里。请保持“复制时包含回读坐标”未勾选。
       render: text
     validations:
       required: true

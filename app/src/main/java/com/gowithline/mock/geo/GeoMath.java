@@ -53,6 +53,18 @@ public final class GeoMath {
         return result < 0 ? result + 360.0 : result;
     }
 
+    /** Signed short arc from one longitude in [-180, 180] to another. */
+    static double longitudeDelta(double from, double to) {
+        double delta = to - from;
+        if (delta > 180.0) {
+            return delta - 360.0;
+        }
+        if (delta < -180.0) {
+            return delta + 360.0;
+        }
+        return delta;
+    }
+
     /** Meters per degree of longitude at the given latitude. */
     public static double metersPerDegreeLng(double latitude) {
         return Math.toRadians(1.0) * EARTH_RADIUS_METERS

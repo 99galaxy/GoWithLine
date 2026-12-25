@@ -34,10 +34,8 @@ import androidx.core.location.LocationCompat;
 
 import com.gowithline.mock.MainActivity;
 import com.gowithline.mock.R;
-import com.gowithline.mock.geo.GeoMath;
 import com.gowithline.mock.geo.PointD;
 import com.gowithline.mock.geo.RoutePath;
-import com.gowithline.mock.geo.RouteSimulator;
 import com.gowithline.mock.ui.FloatingSpeedWindow;
 import com.gowithline.mock.util.FormatUtils;
 import com.gowithline.mock.util.MockLocationHelper;
@@ -45,7 +43,6 @@ import com.gowithline.mock.util.Prefs;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
@@ -98,16 +95,11 @@ public class MockLocationService extends Service {
     private Handler mainHandler;
     private PowerManager.WakeLock wakeLock;
 
-    private RouteSimulator simulator;
+    private SimulationMotion motion;
     private volatile int state = SimulationSnapshot.STATE_IDLE;
     private int mode = SimulationSnapshot.MODE_ROUTE;
     private double speedMps = 1.4;
     private boolean loop;
-    private double joyLat = Double.NaN;
-    private double joyLng = Double.NaN;
-    private float joyBearing;
-    private boolean joyActive;
-    private double joyTravelledMeters;
     private boolean gpsReady;
     private boolean networkReady;
     private boolean fusedReady;
@@ -115,6 +107,7 @@ public class MockLocationService extends Service {
     private String networkError;
     private String fusedError;
     private String lastProviderError;
+    private String startupError;
     private int injectedCount;
     private String lastInjectionError;
     private int consecutiveInjectionFailures;
@@ -128,7 +121,6 @@ public class MockLocationService extends Service {
     private FloatingSpeedWindow floatingWindow;
     private volatile boolean foregroundStarted;
     private volatile boolean destroyed;
-    private long lastTickElapsed;
     private long lastNotificationElapsed;
     private long revision;
 
@@ -145,37 +137,18 @@ public class MockLocationService extends Service {
             }
 
             long now = SystemClock.elapsedRealtime();
-            if (state == SimulationSnapshot.STATE_RUNNING) {
-                long delta = now - lastTickElapsed;
-                lastTickElapsed = now;
-                if (mode == SimulationSnapshot.MODE_JOYSTICK) {
-                    if (joyActive && speedMps > 0.0 && delta > 0) {
-                        double distance = speedMps * (delta / 1000.0);
-                        PointD next = GeoMath.destinationPoint(
-                                new PointD(joyLat, joyLng), joyBearing, distance);
-                        joyLat = next.lat;
-                        joyLng = next.lng;
-                        joyTravelledMeters += distance;
-                    }
-                } else if (simulator != null && delta > 0) {
-                    simulator.advance(delta);
-                    if (simulator.isFinished()) {
-                        state = SimulationSnapshot.STATE_FINISHED;
-                        updateFloatingWindow();
-                    }
-                }
-            } else {
-                lastTickElapsed = now;
+            motion.advanceTo(now);
+            if (state == SimulationSnapshot.STATE_RUNNING && motion.isFinished()) {
+                state = SimulationSnapshot.STATE_FINISHED;
+                updateFloatingWindow();
             }
 
-            RoutePath.Sample sample = currentSample();
-            if (sample != null) {
-                publishLocation(sample);
-                publishSnapshot(sample);
-                if (now - lastNotificationElapsed >= NOTIFICATION_INTERVAL_MS) {
-                    lastNotificationElapsed = now;
-                    updateNotification();
-                }
+            RoutePath.Sample sample = motion.getSample();
+            publishLocation(sample);
+            publishSnapshot(sample);
+            if (now - lastNotificationElapsed >= NOTIFICATION_INTERVAL_MS) {
+                lastNotificationElapsed = now;
+                updateNotification();
             }
 
             long delay = state == SimulationSnapshot.STATE_RUNNING
@@ -243,15 +216,16 @@ public class MockLocationService extends Service {
                 startForegroundCompat(buildNotification(true));
             } catch (Exception e) {
                 Log.e(TAG, "startForeground failed", e);
+                workerHandler.post(this::resetDiagnostics);
                 handleError(getString(R.string.error_foreground_start));
                 return START_NOT_STICKY;
             }
             Intent startIntent = new Intent(intent);
             workerHandler.post(() -> startSimulation(startIntent));
         } else if (ACTION_PAUSE.equals(action)) {
-            workerHandler.post(this::pauseSimulation);
+            pause();
         } else if (ACTION_RESUME.equals(action)) {
-            workerHandler.post(this::resumeSimulation);
+            resume();
         } else if (ACTION_STOP.equals(action)) {
             workerHandler.post(() -> stopSimulation(true));
         } else {
@@ -296,11 +270,13 @@ public class MockLocationService extends Service {
     // ---------------------------------------------------------------------
 
     public void pause() {
-        workerHandler.post(this::pauseSimulation);
+        long now = SystemClock.elapsedRealtime();
+        workerHandler.post(() -> pauseSimulation(now));
     }
 
     public void resume() {
-        workerHandler.post(this::resumeSimulation);
+        long now = SystemClock.elapsedRealtime();
+        workerHandler.post(() -> resumeSimulation(now));
     }
 
     public void stopSimulation() {
@@ -308,22 +284,21 @@ public class MockLocationService extends Service {
     }
 
     public void setSpeedMps(double speedMps) {
+        long now = SystemClock.elapsedRealtime();
         workerHandler.post(() -> {
             this.speedMps = clampSpeed(speedMps);
-            if (simulator != null) {
-                simulator.setSpeedMps(this.speedMps);
-            }
-            if (state == SimulationSnapshot.STATE_RUNNING
-                    || state == SimulationSnapshot.STATE_PAUSED
-                    || state == SimulationSnapshot.STATE_FINISHED) {
-                RoutePath.Sample sample = currentSample();
-                if (sample != null) {
-                    publishSnapshot(sample);
-                }
-            }
-            updateFloatingWindow();
             Prefs.get(this).edit()
                     .putFloat(Prefs.SPEED_KMH, (float) (this.speedMps * 3.6)).apply();
+            if (motion != null) {
+                motion.setSpeedMps(this.speedMps, now);
+                if (state == SimulationSnapshot.STATE_RUNNING && motion.isFinished()) {
+                    state = SimulationSnapshot.STATE_FINISHED;
+                    republishRunState();
+                    return;
+                }
+                publishSnapshot(motion.getSample());
+            }
+            updateFloatingWindow();
         });
     }
 
@@ -397,6 +372,7 @@ public class MockLocationService extends Service {
         }
         mainHandler.removeCallbacks(errorStopRunnable);
         stopTickAndProviders();
+        resetDiagnostics();
 
         mode = intent.getIntExtra(EXTRA_MODE, SimulationSnapshot.MODE_ROUTE);
         speedMps = clampSpeed(intent.getDoubleExtra(EXTRA_SPEED_MPS, 1.4));
@@ -411,23 +387,16 @@ public class MockLocationService extends Service {
                 return;
             }
 
-            simulator = null;
-            joyLat = lat;
-            joyLng = lng;
-            joyBearing = 0.0f;
-            joyActive = false;
-            joyTravelledMeters = 0.0;
-
             if (!setupProviders()) {
                 handleError(getString(R.string.error_mock_permission));
                 return;
             }
             acquireWakeLock();
-            Log.i(TAG, "joystick simulation started: lat=" + lat + " lng=" + lng
-                    + " speedMps=" + speedMps
+            Log.i(TAG, "joystick simulation started: speedMps=" + speedMps
                     + " gps=" + gpsReady + " network=" + networkReady
                     + " fused=" + fusedReady);
-            beginRun(currentSample());
+            beginRun(new SimulationMotion(new PointD(lat, lng), speedMps,
+                    SystemClock.elapsedRealtime()));
             return;
         }
 
@@ -461,24 +430,20 @@ public class MockLocationService extends Service {
         }
         acquireWakeLock();
 
-        simulator = new RouteSimulator(path, speedMps, loop);
         Log.i(TAG, "simulation started: points=" + points.size()
                 + " totalMeters=" + path.getTotalMeters()
                 + " speedMps=" + speedMps
                 + " loop=" + loop
                 + " gps=" + gpsReady + " network=" + networkReady
                 + " fused=" + fusedReady);
-        beginRun(simulator.getSample());
+        beginRun(new SimulationMotion(path, speedMps, loop, SystemClock.elapsedRealtime()));
     }
 
-    private void beginRun(RoutePath.Sample initialSample) {
-        if (initialSample == null) {
-            handleError(getString(R.string.error_invalid_route));
-            return;
-        }
-        state = SimulationSnapshot.STATE_RUNNING;
-        lastTickElapsed = SystemClock.elapsedRealtime();
-        lastNotificationElapsed = 0L;
+    private void resetDiagnostics() {
+        startupError = null;
+        gpsError = null;
+        networkError = null;
+        fusedError = null;
         injectedCount = 0;
         consecutiveInjectionFailures = 0;
         lastInjectionError = null;
@@ -488,8 +453,15 @@ public class MockLocationService extends Service {
         echoElapsedMs = 0L;
         injectedLat = Double.NaN;
         injectedLng = Double.NaN;
+    }
+
+    private void beginRun(SimulationMotion motion) {
+        this.motion = motion;
+        state = SimulationSnapshot.STATE_RUNNING;
+        lastNotificationElapsed = 0L;
         updateDiagnostics();
         showFloatingWindowIfEnabled();
+        RoutePath.Sample initialSample = motion.getSample();
         publishLocation(initialSample);
         publishSnapshot(initialSample);
         updateNotification();
@@ -498,64 +470,38 @@ public class MockLocationService extends Service {
         workerHandler.post(tickRunnable);
     }
 
-    private RoutePath.Sample currentSample() {
-        if (mode == SimulationSnapshot.MODE_JOYSTICK) {
-            if (Double.isNaN(joyLat) || Double.isNaN(joyLng)) {
-                return null;
-            }
-            return new RoutePath.Sample(new PointD(joyLat, joyLng), joyBearing, 0);
-        }
-        return simulator == null ? null : simulator.getSample();
-    }
-
     public void setJoystickDirection(double bearingDegrees, boolean active) {
+        long now = SystemClock.elapsedRealtime();
         workerHandler.post(() -> {
-            if (mode != SimulationSnapshot.MODE_JOYSTICK
-                    || state != SimulationSnapshot.STATE_RUNNING) {
-                return;
+            if (mode == SimulationSnapshot.MODE_JOYSTICK
+                    && state == SimulationSnapshot.STATE_RUNNING) {
+                motion.setJoystickDirection(bearingDegrees, active, now);
             }
-            joyBearing = (float) GeoMath.normalizeBearing(bearingDegrees);
-            joyActive = active;
         });
     }
 
-    private void pauseSimulation() {
+    private void pauseSimulation(long now) {
         if (state != SimulationSnapshot.STATE_RUNNING) {
             if (state == SimulationSnapshot.STATE_IDLE) {
                 stopSelf();
             }
             return;
         }
-        if (mode != SimulationSnapshot.MODE_JOYSTICK && simulator == null) {
-            return;
-        }
-        state = SimulationSnapshot.STATE_PAUSED;
-        if (mode == SimulationSnapshot.MODE_JOYSTICK) {
-            joyActive = false;
-        } else {
-            simulator.pause();
-            Log.i(TAG, "simulation paused at " + simulator.getTravelledMeters() + "m");
-        }
+        motion.pause(now);
+        state = motion.isFinished() ? SimulationSnapshot.STATE_FINISHED
+                : SimulationSnapshot.STATE_PAUSED;
         republishRunState();
     }
 
-    private void resumeSimulation() {
+    private void resumeSimulation(long now) {
         if (state != SimulationSnapshot.STATE_PAUSED) {
             if (state == SimulationSnapshot.STATE_IDLE) {
                 stopSelf();
             }
             return;
         }
-        if (mode != SimulationSnapshot.MODE_JOYSTICK && simulator == null) {
-            return;
-        }
+        motion.resume(now);
         state = SimulationSnapshot.STATE_RUNNING;
-        if (mode == SimulationSnapshot.MODE_JOYSTICK) {
-            joyActive = false;
-        } else {
-            simulator.resume();
-            Log.i(TAG, "simulation resumed at " + simulator.getTravelledMeters() + "m");
-        }
         republishRunState();
         // Re-arm the control surface: resuming from the notification must not
         // leave a joystick run without its overlay.
@@ -564,12 +510,9 @@ public class MockLocationService extends Service {
 
     /** Publishes the current sample and refreshes notification + overlay. */
     private void republishRunState() {
-        lastTickElapsed = SystemClock.elapsedRealtime();
-        RoutePath.Sample sample = currentSample();
-        if (sample != null) {
-            publishLocation(sample);
-            publishSnapshot(sample);
-        }
+        RoutePath.Sample sample = motion.getSample();
+        publishLocation(sample);
+        publishSnapshot(sample);
         updateNotification();
         updateFloatingWindow();
     }
@@ -579,11 +522,7 @@ public class MockLocationService extends Service {
         mainHandler.removeCallbacks(errorStopRunnable);
         stopTickAndProviders();
         state = SimulationSnapshot.STATE_IDLE;
-        simulator = null;
-        joyActive = false;
-        joyTravelledMeters = 0.0;
-        joyLat = Double.NaN;
-        joyLng = Double.NaN;
+        motion = null;
         hideFloatingWindow();
         SimulationSnapshot idle = SimulationSnapshot.idle();
         snapshot = idle;
@@ -607,12 +546,12 @@ public class MockLocationService extends Service {
 
     private void handleError(String message) {
         workerHandler.post(() -> {
+            if (injectedCount == 0) {
+                startupError = message;
+            }
             stopTickAndProviders();
             state = SimulationSnapshot.STATE_IDLE;
-            simulator = null;
-            joyActive = false;
-            joyLat = Double.NaN;
-            joyLng = Double.NaN;
+            motion = null;
             hideFloatingWindow();
             SimulationSnapshot error = new SimulationSnapshot(
                     SimulationSnapshot.STATE_ERROR, mode, Double.NaN, Double.NaN,
@@ -642,10 +581,6 @@ public class MockLocationService extends Service {
         if (locationManager == null) {
             return false;
         }
-        gpsError = null;
-        networkError = null;
-        fusedError = null;
-
         gpsReady = addProvider(LocationManager.GPS_PROVIDER,
                 false, true, false, false, true, true, true, true);
         if (!gpsReady) {
@@ -724,9 +659,7 @@ public class MockLocationService extends Service {
     private void publishLocation(RoutePath.Sample sample) {
         injectedLat = sample.point.lat;
         injectedLng = sample.point.lng;
-        boolean moving = state == SimulationSnapshot.STATE_RUNNING
-                && (mode != SimulationSnapshot.MODE_JOYSTICK || joyActive);
-        float locationSpeed = moving ? (float) speedMps : 0.0f;
+        float locationSpeed = motion.isMoving() ? (float) speedMps : 0.0f;
 
         boolean any = false;
         any |= setTestLocation(LocationManager.GPS_PROVIDER, sample,
@@ -869,7 +802,7 @@ public class MockLocationService extends Service {
                 gpsError, networkError, fusedError,
                 injectedCount, lastInjectionError,
                 echoCount, echoLat, echoLng,
-                injectedLat, injectedLng, echoElapsedMs);
+                injectedLat, injectedLng, echoElapsedMs, startupError);
     }
 
     private void showFloatingWindowIfEnabled() {
@@ -904,24 +837,6 @@ public class MockLocationService extends Service {
     // ---------------------------------------------------------------------
 
     private void publishSnapshot(RoutePath.Sample sample) {
-        if (sample == null) {
-            return;
-        }
-        double travelled;
-        double total;
-        double progress;
-        if (mode == SimulationSnapshot.MODE_JOYSTICK) {
-            travelled = joyTravelledMeters;
-            total = 0.0;
-            progress = 0.0;
-        } else {
-            if (simulator == null) {
-                return;
-            }
-            travelled = simulator.getTravelledMeters();
-            total = simulator.getTotalMeters();
-            progress = simulator.getProgress();
-        }
         SimulationSnapshot current = new SimulationSnapshot(
                 state,
                 mode,
@@ -929,9 +844,9 @@ public class MockLocationService extends Service {
                 sample.point.lng,
                 sample.bearingDegrees,
                 speedMps,
-                travelled,
-                total,
-                progress,
+                motion.getTravelledMeters(),
+                motion.getTotalMeters(),
+                motion.getProgress(),
                 loop,
                 null,
                 ++revision);
@@ -1037,12 +952,11 @@ public class MockLocationService extends Service {
     }
 
     private String buildNotificationText(boolean starting) {
-        if (starting) {
+        if (starting || motion == null) {
             return getString(R.string.notification_starting);
         }
         if (mode == SimulationSnapshot.MODE_JOYSTICK) {
-            String joystickTravelled =
-                    FormatUtils.formatDistance(joyTravelledMeters);
+            String joystickTravelled = FormatUtils.formatDistance(motion.getTravelledMeters());
             switch (state) {
                 case SimulationSnapshot.STATE_RUNNING:
                     return getString(R.string.notification_joystick_running,
@@ -1054,11 +968,8 @@ public class MockLocationService extends Service {
                     return getString(R.string.notification_starting);
             }
         }
-        if (simulator == null) {
-            return getString(R.string.notification_starting);
-        }
-        String travelled = FormatUtils.formatDistance(simulator.getTravelledMeters());
-        String total = FormatUtils.formatDistance(simulator.getTotalMeters());
+        String travelled = FormatUtils.formatDistance(motion.getTravelledMeters());
+        String total = FormatUtils.formatDistance(motion.getTotalMeters());
         switch (state) {
             case SimulationSnapshot.STATE_RUNNING:
                 return getString(R.string.notification_running,
